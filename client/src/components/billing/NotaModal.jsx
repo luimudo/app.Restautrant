@@ -19,6 +19,7 @@ const NotaModal = ({ factura, onClose, onEmitida }) => {
     const [monto, setMonto] = useState('');
     const [cantidades, setCantidades] = useState({});
     const [devolucion, setDevolucion] = useState({ metodo_pago: 'efectivo', referencia: '' });
+    const [sesionElegida, setSesionElegida] = useState('');
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
     const [result, setResult] = useState(null);
@@ -29,6 +30,7 @@ const NotaModal = ({ factura, onClose, onEmitida }) => {
             .then((res) => readJson(res, 'No se pudo cargar las opciones de la nota.'))
             .then((body) => {
                 setOpciones(body);
+                setSesionElegida('');
                 setMotivoCodigo(body.motivos.nota_credito[0]?.codigo || '');
             })
             .catch((e) => setLoadError(e.message));
@@ -54,10 +56,22 @@ const NotaModal = ({ factura, onClose, onEmitida }) => {
 
     const nuevoVigente = opciones ? round2(tipo === 'nota_credito' ? opciones.importe_vigente - total : opciones.importe_vigente + total) : 0;
     const devolver = opciones ? round2(Math.max(0, Number(opciones.origen.monto_cobrado) - nuevoVigente)) : 0;
+    const sesionesCaja = opciones?.sesiones_caja;
+    const sesionId = sesionesCaja?.length === 1 ? sesionesCaja[0].id : Number(sesionElegida) || null;
+    const requiereCaja = devolver > 0 && Array.isArray(sesionesCaja);
+    const sinCajaParaEfectivo = requiereCaja && sesionesCaja.length === 0 && devolucion.metodo_pago === 'efectivo';
 
     const emitir = async (event) => {
         event.preventDefault();
         setError('');
+        if (requiereCaja && sesionesCaja.length > 0 && !sesionId) {
+            setError('Elija la caja donde se registrará la devolución.');
+            return;
+        }
+        if (sinCajaParaEfectivo) {
+            setError('Abra una caja de la sede para devolver en efectivo.');
+            return;
+        }
         if (!(total > 0)) {
             setError(motivo?.modo === 'items' ? 'Indique la cantidad a devolver de al menos un ítem.' : 'Ingrese el importe de la nota.');
             return;
@@ -75,7 +89,7 @@ const NotaModal = ({ factura, onClose, onEmitida }) => {
                     items: motivo.modo === 'items'
                         ? Object.entries(cantidades).filter(([, c]) => Number(c) > 0).map(([productoId, cantidad]) => ({ producto_id: Number(productoId), cantidad: Number(cantidad) }))
                         : undefined,
-                    devolucion: devolver > 0 ? devolucion : undefined
+                    devolucion: devolver > 0 ? { ...devolucion, sesion_id: sesionId } : undefined
                 })
             });
             const nota = await readJson(res, 'No se pudo emitir la nota.');
@@ -201,15 +215,24 @@ const NotaModal = ({ factura, onClose, onEmitida }) => {
                                     {METODOS_COBRO.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
                                 </select>
                             </Field>
-                            {devolucion.metodo_pago === 'efectivo'
-                                ? <p className="text-xs text-gray-500 self-end pb-2">Sale de la caja abierta de la sede.</p>
-                                : <Field label="N° de operación (opcional)"><input className="input" value={devolucion.referencia} onChange={(e) => setDevolucion({ ...devolucion, referencia: e.target.value })} maxLength={100} /></Field>}
+                            {requiereCaja && sesionesCaja.length > 0 && (
+                                <Field label="Caja para la devolución">
+                                    <select className="input" value={sesionId ?? ''} onChange={(e) => { setSesionElegida(e.target.value); setError(''); }} required>
+                                        <option value="" disabled>Seleccione una caja abierta</option>
+                                        {sesionesCaja.map((sesion) => <option key={sesion.id} value={sesion.id}>{sesion.caja_descripcion}</option>)}
+                                    </select>
+                                </Field>
+                            )}
+                            {sinCajaParaEfectivo && <p className="text-sm text-rose-700 self-end">Abra una caja de la sede y vuelva a abrir la nota para devolver en efectivo.</p>}
+                            {devolucion.metodo_pago !== 'efectivo' && (
+                                <Field label="N° de operación (opcional)"><input className="input" value={devolucion.referencia} onChange={(e) => setDevolucion({ ...devolucion, referencia: e.target.value })} maxLength={100} /></Field>
+                            )}
                         </div>
                     )}
 
                     <div className="flex gap-3 pt-1">
                         <button type="button" className="btn btn-secondary flex-1" onClick={onClose}>Cancelar</button>
-                        <button type="submit" className={`btn flex-1 ${motivo?.modo === 'total' ? 'bg-rose-600 hover:bg-rose-700 text-white' : 'btn-primary'}`} disabled={saving || !motivo}>
+                        <button type="submit" className={`btn flex-1 ${motivo?.modo === 'total' ? 'bg-rose-600 hover:bg-rose-700 text-white' : 'btn-primary'}`} disabled={saving || !motivo || sinCajaParaEfectivo}>
                             {saving ? 'Emitiendo...' : `Emitir ${TIPO_LABEL[tipo].toLowerCase()} · ${money(total)}`}
                         </button>
                     </div>

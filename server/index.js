@@ -1171,19 +1171,22 @@ app.get('/api/caja/sesion-activa', allowAdminOrCashier, requireSede, async (req,
     }
 });
 
-// Open sessions of the sede, one per caja: the sale picks the caja it is registered in.
+const listarSesionesAbiertas = async (req, sedeId) => {
+    const permitidas = await cajasDelUsuario(pool, req);
+    if (permitidas?.length === 0) return [];
+    const [rows] = await pool.query(
+        `SELECT s.id, s.caja_id, c.descripcion AS caja_descripcion, s.fecha_apertura${tieneCajaAlmacen ? ', a.nombre AS almacen_nombre' : ''}
+         FROM caja_sesiones s JOIN cajas c ON c.id = s.caja_id
+         ${tieneCajaAlmacen ? 'LEFT JOIN almacenes a ON a.id = c.almacen_id' : ''}
+         WHERE s.sede_id = ? AND s.estado = 'abierta'${permitidas === null ? '' : ' AND s.caja_id IN (?)'} ORDER BY c.descripcion ASC`,
+        permitidas === null ? [sedeId] : [sedeId, permitidas]
+    );
+    return rows;
+};
+
 app.get('/api/caja/sesiones-abiertas', allowAdminOrCashier, requireSede, async (req, res) => {
     try {
-        const permitidas = await cajasDelUsuario(pool, req);
-        if (permitidas !== null && permitidas.length === 0) return res.json([]);
-        const [rows] = await pool.query(
-            `SELECT s.id, s.caja_id, c.descripcion AS caja_descripcion, s.fecha_apertura${tieneCajaAlmacen ? ', a.nombre AS almacen_nombre' : ''}
-             FROM caja_sesiones s JOIN cajas c ON c.id = s.caja_id
-             ${tieneCajaAlmacen ? 'LEFT JOIN almacenes a ON a.id = c.almacen_id' : ''}
-             WHERE s.sede_id = ? AND s.estado = 'abierta'${permitidas === null ? '' : ' AND s.caja_id IN (?)'} ORDER BY c.descripcion ASC`,
-            permitidas === null ? [sedeOf(req)] : [sedeOf(req), permitidas]
-        );
-        res.json(rows);
+        res.json(await listarSesionesAbiertas(req, sedeOf(req)));
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1496,6 +1499,8 @@ app.post('/api/caja/cierre', allowAdminOrCashier, requireSede, async (req, res) 
     try {
         await connection.beginTransaction();
 
+        // Wait for any refund in this session before calculating the closing balance.
+        await connection.query('SELECT id FROM caja_sesiones WHERE id = ? AND sede_id = ? FOR UPDATE', [sessionId, sedeId]);
         const summary = await buildCashSessionSummary(connection, sessionId, sedeId);
         if (!summary) {
             await connection.rollback();
@@ -4370,11 +4375,36 @@ const validarOrigenNota = (origen) => {
     }
 };
 
+const sesionParaDevolucion = async (connection, req, origen, seleccion) => {
+    if (!origen.pedido_id) return null;
+    const sesionId = seleccion ?? null;
+    if (sesionId !== null && (!Number.isSafeInteger(sesionId) || sesionId <= 0)) {
+        throw new FacturacionError(400, 'Seleccione una sesion de caja valida');
+    }
+
+    const permitidas = await cajasDelUsuario(connection, req);
+    if (permitidas?.length === 0) throw new FacturacionError(403, CAJA_AJENA);
+    const [sesiones] = await connection.query(
+        `SELECT id FROM caja_sesiones
+         WHERE sede_id = ? AND estado = 'abierta'
+         ${sesionId === null ? '' : 'AND id = ?'}
+         ${permitidas === null ? '' : 'AND caja_id IN (?)'}
+         LIMIT 2 FOR UPDATE`,
+        [origen.sede_id, ...(sesionId === null ? [] : [sesionId]), ...(permitidas === null ? [] : [permitidas])]
+    );
+    if (sesiones.length > 1) throw new FacturacionError(409, 'Seleccione la caja donde se registrara la devolucion');
+    if (sesionId !== null && sesiones.length === 0) {
+        throw new FacturacionError(409, 'La caja seleccionada ya no esta disponible. Vuelva a abrir la nota y elija una caja abierta');
+    }
+    return sesiones[0]?.id ?? null;
+};
+
 app.get('/api/facturas/:id/notas/opciones', allowAdmin, async (req, res) => {
     try {
         const origen = await findFactura(pool, req, req.params.id);
         validarOrigenNota(origen);
         const opciones = await opcionesNota(pool, origen);
+        const sesionesCaja = origen.pedido_id ? await listarSesionesAbiertas(req, origen.sede_id) : null;
         const motivos = Object.fromEntries(Object.entries(MOTIVOS_NOTA).map(([tipo, lista]) => [
             tipo,
             Object.entries(lista)
@@ -4387,6 +4417,7 @@ app.get('/api/facturas/:id/notas/opciones', allowAdmin, async (req, res) => {
                 monto_nc: origen.monto_nc, monto_nd: origen.monto_nd, monto_cobrado: origen.monto_cobrado, saldo: origen.saldo,
                 cliente_nombre: origen.cliente_nombre, condicion_pago: origen.condicion_pago },
             ...opciones,
+            sesiones_caja: sesionesCaja,
             motivos
         });
     } catch (err) {
@@ -4409,6 +4440,8 @@ app.post('/api/facturas/:id/notas', allowAdmin, async (req, res) => {
     const connection = await pool.getConnection();
     let notaId;
     try {
+        // Read the current balance after acquiring the selected session's lock.
+        await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
         await connection.beginTransaction();
         const origen = await findFactura(connection, req, req.params.id, true);
         validarOrigenNota(origen);
@@ -4458,10 +4491,8 @@ app.post('/api/facturas/:id/notas', allowAdmin, async (req, res) => {
         if (devolver > 0) {
             const metodo = String(body.devolucion?.metodo_pago || '').trim().toLowerCase();
             if (!METODOS_COBRO.includes(metodo)) throw new FacturacionError(400, `El cliente ya pago: indique como se le devuelven S/ ${devolver.toFixed(2)}`);
-            // A free invoice was never collected through a caja, so its refund does not go through one either.
-            const esLibre = !origen.pedido_id;
-            const sesionId = esLibre ? null : await openCashSession(connection, origen.sede_id);
-            if (metodo === 'efectivo' && !esLibre) {
+            const sesionId = await sesionParaDevolucion(connection, req, origen, body.devolucion?.sesion_id);
+            if (metodo === 'efectivo' && origen.pedido_id) {
                 if (!sesionId) throw new FacturacionError(409, 'Para devolver en efectivo abra la caja de la sede');
                 const summary = await buildCashSessionSummary(connection, sesionId, origen.sede_id);
                 if (devolver > Number(summary.resumen.monto_teorico)) {
